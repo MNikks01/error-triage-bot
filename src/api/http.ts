@@ -6,6 +6,16 @@ import { pinoHttp } from "pino-http";
 import type { Histogram } from "prom-client";
 import { z } from "zod";
 
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Locals {
+      /** Set by bearerAuth on authenticated routes. */
+      apiKeyId?: number;
+    }
+  }
+}
+
 export interface BaseAppOptions {
   logLevel: string;
   trustProxy: boolean;
@@ -33,7 +43,10 @@ export function createBaseApp(o: BaseAppOptions): Express {
   app.use(helmet());
   app.use((req, res, next) => {
     const end = o.httpDuration.startTimer();
-    res.on("finish", () => end({ method: req.method, route: req.route ? `${req.baseUrl}${req.route.path}` : "unmatched", status_code: res.statusCode }));
+    res.on("finish", () => {
+      const route = (req.route as { path?: string } | undefined)?.path;
+      end({ method: req.method, route: route ? `${req.baseUrl}${route}` : "unmatched", status_code: res.statusCode });
+    });
     next();
   });
   return app;
@@ -61,11 +74,27 @@ export function bearerAuth(findKeyId: (rawKey: string) => Promise<number | undef
   };
 }
 
-const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
+interface HttpError {
+  status?: number;
+  statusCode?: number;
+  type?: string;
+  expose?: boolean;
+  message?: string;
+}
+
+const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next) => {
   if (err instanceof z.ZodError) return void res.status(400).json({ error: "Invalid request", issues: z.flattenError(err) });
-  const status: number = err.status ?? err.statusCode ?? 500;
+  const e: HttpError = typeof err === "object" && err !== null ? err : {};
+  const status = e.status ?? e.statusCode ?? 500;
   if (status >= 500) req.log.error({ err }, "request failed");
-  const message = status >= 500 ? "Internal Server Error" : err.type === "entity.parse.failed" ? "Invalid JSON body" : err.expose ? err.message : "Bad request";
+  const message =
+    status >= 500
+      ? "Internal Server Error"
+      : e.type === "entity.parse.failed"
+        ? "Invalid JSON body"
+        : e.expose
+          ? (e.message ?? "Bad request")
+          : "Bad request";
   res.status(status).json({ error: message });
 };
 

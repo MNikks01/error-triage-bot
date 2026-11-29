@@ -1,5 +1,6 @@
-import pg from "pg";
+import pino from "pino";
 import { loadConfig } from "./config.js";
+import { createPool } from "./db/pool.js";
 import { PgRepository } from "./db/repository.js";
 
 const name = process.argv[2];
@@ -7,7 +8,8 @@ if (!name) {
   console.error("usage: keys:create <name>");
   process.exit(1);
 }
-const pool = new pg.Pool({ connectionString: loadConfig().DATABASE_URL });
+const config = loadConfig();
+const pool = createPool(config, pino({ level: config.LOG_LEVEL }), "error-triage-keys");
 try {
   const key = await new PgRepository(pool).createKey(name);
   // Printed once; only the SHA-256 hash is stored.

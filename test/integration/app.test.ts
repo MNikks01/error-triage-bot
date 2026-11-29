@@ -32,14 +32,23 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
       headers: {
         "content-type": "application/json",
         "sentry-hook-resource": opts.resource ?? "error",
-        "sentry-hook-signature": createHmac("sha256", opts.secret ?? SECRET).update(raw).digest("hex"),
+        "sentry-hook-signature": createHmac("sha256", opts.secret ?? SECRET)
+          .update(raw)
+          .digest("hex"),
       },
       payload: raw,
     });
   };
   const ingest = async (o: Parameters<typeof sentryPayload>[0] = {}) => (await post(sentryPayload({ eventId: eventId(), ...o }))).json();
   const auth = () => ({ authorization: `Bearer ${key}` });
-  const digest = (force = false) => runDigest(repo, createMetrics(), silent, { slackWebhookUrl: "https://hooks.slack.com/services/T/B/x", intervalHours: 24, topN: 10, force, send: async (_u, p) => void sent.push(p) });
+  const digest = (force = false) =>
+    runDigest(repo, createMetrics(), silent, {
+      slackWebhookUrl: "https://hooks.slack.com/services/T/B/x",
+      intervalHours: 24,
+      topN: 10,
+      force,
+      send: async (_u, p) => void sent.push(p),
+    });
 
   beforeAll(async () => {
     admin = new pg.Pool({ connectionString: adminUrl });
@@ -51,7 +60,15 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
     repo = new PgRepository(pool);
     key = await repo.createKey("test");
     app = buildApp({
-      config: { LOG_LEVEL: "silent", RATE_LIMIT_PER_MINUTE: 1000, WEBHOOK_RATE_LIMIT_PER_MINUTE: 1000, TRUST_PROXY: false, SENTRY_CLIENT_SECRET: SECRET, USER_HASH_SALT: "salt-0123456789abcdef", CLUSTER_DISTANCE: 0.2 },
+      config: {
+        LOG_LEVEL: "silent",
+        RATE_LIMIT_PER_MINUTE: 1000,
+        WEBHOOK_RATE_LIMIT_PER_MINUTE: 1000,
+        TRUST_PROXY: false,
+        SENTRY_CLIENT_SECRET: SECRET,
+        USER_HASH_SALT: "salt-0123456789abcdef",
+        CLUSTER_DISTANCE: 0.2,
+      },
       repo,
       embedder: new HashingEmbedder(),
       hintsEnabled: true,
@@ -65,6 +82,29 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
     await admin?.end();
   });
 
+  it("fails readiness once shutdown starts so traffic drains", async () => {
+    let stopping = false;
+    const draining = buildApp({
+      config: {
+        LOG_LEVEL: "silent",
+        RATE_LIMIT_PER_MINUTE: 1000,
+        WEBHOOK_RATE_LIMIT_PER_MINUTE: 1000,
+        TRUST_PROXY: false,
+        SENTRY_CLIENT_SECRET: SECRET,
+        USER_HASH_SALT: "salt-0123456789abcdef",
+        CLUSTER_DISTANCE: 0.2,
+      },
+      repo,
+      embedder: new HashingEmbedder(),
+      hintsEnabled: false,
+      triggerDigest: () => Promise.resolve("disabled" as const),
+      isShuttingDown: () => stopping,
+    });
+    expect((await inject(draining, "/readyz")).statusCode).toBe(200);
+    stopping = true;
+    expect((await inject(draining, "/readyz")).json()).toEqual({ status: "shutting_down" });
+  });
+
   it("reports health, readiness and metrics", async () => {
     expect((await inject(app, "/healthz")).statusCode).toBe(200);
     expect((await inject(app, "/readyz")).json()).toEqual({ status: "ready" });
@@ -73,16 +113,23 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
 
   it("rejects unsigned or mis-signed webhooks and ignores other resources", async () => {
     const body = sentryPayload({ eventId: eventId() });
-    expect((await inject(app, { method: "POST", url: "/webhooks/sentry", headers: { "sentry-hook-resource": "error" }, payload: body })).statusCode).toBe(401);
+    expect(
+      (await inject(app, { method: "POST", url: "/webhooks/sentry", headers: { "sentry-hook-resource": "error" }, payload: body }))
+        .statusCode,
+    ).toBe(401);
     expect((await post(body, { secret: "wrong-secret-0123456789" })).statusCode).toBe(401);
-    expect((await post({ action: "created", data: { installation: {} } }, { resource: "installation" })).json()).toEqual({ status: "ignored" });
+    expect((await post({ action: "created", data: { installation: {} } }, { resource: "installation" })).json()).toEqual({
+      status: "ignored",
+    });
     expect((await post({ action: "created", data: {} })).statusCode).toBe(400);
   });
 
   it("groups repeats by fingerprint, merges near-duplicates by embedding and keeps different errors apart", async () => {
     const first = await ingest({ userId: "u1" });
     expect(first.status).toBe("created");
-    expect(await ingest({ userId: "u2", value: "Cannot read properties of undefined (reading 'id') for user x@y.io at order 555" })).toEqual({ status: "joined", issueId: first.issueId });
+    expect(
+      await ingest({ userId: "u2", value: "Cannot read properties of undefined (reading 'id') for user x@y.io at order 555" }),
+    ).toEqual({ status: "joined", issueId: first.issueId });
     expect(await ingest({ userId: "u3", fn: "t" })).toEqual({ status: "merged", issueId: first.issueId }); // minified function name
     expect((await ingest({ userId: "u3", fn: "t" })).status).toBe("joined"); // alias recorded, no vector search
     const other = await ingest({ userId: "u1", value: "x.map is not a function" });
@@ -109,7 +156,12 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
     expect((await inject(app, "/v1/issues")).statusCode).toBe(401);
     const { issues } = (await inject(app, { url: "/v1/issues", headers: auth() })).json();
     expect(issues.map((i: { usersAffected: number }) => i.usersAffected)).toEqual([3, 1, 1]);
-    expect(issues[0]).toMatchObject({ events: 4, isNew: true, hintStatus: "pending", frames: ["static/js/main.chunk.js:renderCart", "static/js/main.chunk.js:CheckoutPage"] });
+    expect(issues[0]).toMatchObject({
+      events: 4,
+      isNew: true,
+      hintStatus: "pending",
+      frames: ["static/js/main.chunk.js:renderCart", "static/js/main.chunk.js:CheckoutPage"],
+    });
     expect(JSON.stringify(issues)).not.toMatch(/jane\.doe|203\.0\.113\.7|secret123/);
     const detail = await inject(app, { url: `/v1/issues/${issues[0].id}`, headers: auth() });
     expect(detail.json().title).toMatch(/^TypeError: Cannot read properties/);
@@ -128,7 +180,10 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
     for (let i = 0; i < 4; i++) await runHintJobs(repo, flaky, createMetrics(), silent);
     expect(calls).toBe(5); // two issues once, the failing one three times
     const { rows } = await pool.query("SELECT hint_status, count(*)::int AS n FROM issues GROUP BY 1 ORDER BY 1");
-    expect(rows).toEqual([{ hint_status: "done", n: 2 }, { hint_status: "failed", n: 1 }]);
+    expect(rows).toEqual([
+      { hint_status: "done", n: 2 },
+      { hint_status: "failed", n: 1 },
+    ]);
   });
 
   it("posts one digest per interval, ranked, with hints", async () => {

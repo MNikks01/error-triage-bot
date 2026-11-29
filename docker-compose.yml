@@ -3,6 +3,8 @@ x-app: &app
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 35s
   depends_on:
     postgres: { condition: service_healthy }
   environment: &env

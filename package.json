@@ -14,7 +14,9 @@
     "start": "node dist/server.js",
     "worker": "node dist/worker.js",
     "migrate": "node dist/db/migrate.js",
-    "keys:create": "node dist/keys.js"
+    "keys:create": "node dist/keys.js",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write ."
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
@@ -32,8 +34,11 @@
     "@types/node": "^24.19.4",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.2.1",
+    "eslint": "^10.16.0",
+    "prettier": "^3.10.1",
     "supertest": "^7.3.2",
     "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^3.2.7"
   }
 }

@@ -1,4 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
+import type Anthropic from "@anthropic-ai/sdk";
 import type { HintJob } from "../db/repository.js";
 
 export type HintResult = { status: "done"; hint: string } | { status: "refused" };

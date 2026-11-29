@@ -31,14 +31,23 @@ describe("normalizeEvent", () => {
     expect(e.errorType).toBe("TypeError");
     expect(e.message).toBe("Cannot read properties of undefined (reading 'id') for user <email> at order <n>");
     expect(e.frames).toEqual(["static/js/main.chunk.js:renderCart", "static/js/main.chunk.js:CheckoutPage"]);
-    expect(e.sample).toEqual({ url: "https://shop.acme.com/checkout", browser: "Chrome 131.0", release: "web@2.14.0", environment: "production", sentryUrl: expect.stringMatching(/^https:\/\/acme\.sentry\.io/) });
+    expect(e.sample).toEqual({
+      url: "https://shop.acme.com/checkout",
+      browser: "Chrome 131.0",
+      release: "web@2.14.0",
+      environment: "production",
+      sentryUrl: expect.stringMatching(/^https:\/\/acme\.sentry\.io/),
+    });
     const stored = JSON.stringify(e);
-    for (const secret of ["jane.doe", "203.0.113.7", "user-1", "secret123", "session=abc", "clicked pay"]) expect(stored).not.toContain(secret);
+    for (const secret of ["jane.doe", "203.0.113.7", "user-1", "secret123", "session=abc", "clicked pay"])
+      expect(stored).not.toContain(secret);
     expect(e.userHash).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("gives the same fingerprint across releases and different volatile values", () => {
-    expect(norm({ value: "Cannot read properties of undefined (reading 'id') for user a@b.co at order 1234" }).fingerprint).toBe(norm().fingerprint);
+    expect(norm({ value: "Cannot read properties of undefined (reading 'id') for user a@b.co at order 1234" }).fingerprint).toBe(
+      norm().fingerprint,
+    );
   });
 
   it("gives a different fingerprint for a different error or code path", () => {

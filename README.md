@@ -13,13 +13,13 @@ Takes Sentry error events, groups duplicates, ranks the groups by how many users
 - **Fix hints:** a worker asks Claude for a short cause and fix for each new issue. It retries a failed request up to 3 times and records refusals. Hints are on when `ANTHROPIC_API_KEY` is set.
 - **Slack digest:** the top N issues, with users, events, the top frame, the hint and a Sentry link, posted every `DIGEST_INTERVAL_HOURS` or on demand.
 
-| Endpoint | Auth | Purpose |
-| --- | --- | --- |
-| `POST /webhooks/sentry` | Sentry signature | Ingest an event |
-| `GET /v1/issues?windowHours=24&limit=20&project=` | Bearer key | Ranked issues |
-| `GET /v1/issues/:id` | Bearer key | One issue with its hint |
-| `POST /v1/digest` | Bearer key | Send the Slack digest now |
-| `GET /healthz`, `/readyz`, `/metrics` | no | Liveness, DB readiness, Prometheus (worker: `:9091/healthz`, `:9091/metrics`) |
+| Endpoint                                          | Auth             | Purpose                                                                       |
+| ------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------- |
+| `POST /webhooks/sentry`                           | Sentry signature | Ingest an event                                                               |
+| `GET /v1/issues?windowHours=24&limit=20&project=` | Bearer key       | Ranked issues                                                                 |
+| `GET /v1/issues/:id`                              | Bearer key       | One issue with its hint                                                       |
+| `POST /v1/digest`                                 | Bearer key       | Send the Slack digest now                                                     |
+| `GET /healthz`, `/readyz`, `/metrics`             | no               | Liveness, DB readiness, Prometheus (worker: `:9091/healthz`, `:9091/metrics`) |
 
 ## Run
 
@@ -35,7 +35,7 @@ In Sentry, create an internal integration (Settings > Developer Settings) with t
 Development needs Node 24, pnpm 12 and Docker:
 
 ```bash
-pnpm install && pnpm typecheck && pnpm build
+pnpm install && pnpm lint && pnpm typecheck && pnpm build
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres pnpm test   # needs pgvector; integration tests skip without it
 k6 run -e API_KEY=etb_... -e SENTRY_CLIENT_SECRET=... load/k6.js           # raise RATE_LIMIT_PER_MINUTE and WEBHOOK_RATE_LIMIT_PER_MINUTE for one load-test IP
 ```
@@ -47,14 +47,25 @@ TypeScript (ESM, strict), Express 5 with helmet, express-rate-limit and pino-htt
 ```
 src/sentry/      signature check and event schema
 src/domain/      masking, fingerprinting, the local embedder (behind an Embedder interface)
-src/db/          migrations runner and the Postgres repository (ingest, ranking, hint queue)
+src/db/          pool, migrations runner and the Postgres repository with typed rows (ingest, ranking, hint queue)
 src/hints/       HintProvider interface and the Claude implementation
 src/slack/       digest blocks and delivery
 src/jobs.ts      hint and digest jobs; src/worker.ts runs them on a tick
 src/api/         Express setup (http.ts) and routes
 ```
 
+**Type safety:** TypeScript strict with `noUncheckedIndexedAccess`. ESLint runs with typescript-eslint's type-checked rules, including no floating promises. Every SQL query has a typed row shape, and zod validates env, webhooks and API inputs.
+
+**Operations:**
+
+- **Database pool:** bounded with connect, idle and per-statement timeouts.
+- **API shutdown:** SIGTERM first fails readiness and drains in-flight requests, then closes keep-alive sockets and the pool, under a hard deadline (30 s by default).
+- **Worker shutdown:** the worker finishes the hint call it is running before it exits. A hint job left unfinished is reclaimed after 10 minutes.
+- **Crashes and timeouts:** unhandled errors take the same shutdown path and exit 1. HTTP servers have request, header and keep-alive timeouts, and Claude calls time out after 60 s.
+- **Updates:** Dependabot covers npm packages, Actions and the base image.
+
 Security and privacy:
+
 - **Webhook check:** each webhook is HMAC-verified against the raw bytes with a constant-time comparison.
 - **What is stored:** only type, masked message, frames, URL without its query string, browser, release and environment. Request bodies, headers, cookies, breadcrumbs and user fields are dropped, and users are kept only as a salted SHA-256.
 - **LLM input:** the model sees only the masked report, wrapped as untrusted data.
@@ -62,9 +73,9 @@ Security and privacy:
 - **Access control:** API keys are stored hashed. There are per-IP rate limits, with a separate limit for webhooks, and a 1 MB body limit.
 - **Hardening:** helmet headers, authorization and signature headers redacted from logs, and 5xx details hidden.
 - **Runtime:** containers run non-root on a read-only filesystem.
-- **CI:** runs `pnpm audit`, typecheck, build, tests against pgvector, and a Docker build.
+- **CI:** runs `pnpm audit`, lint, typecheck, build, tests against pgvector, and a Docker build.
 
-**Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 11 ms for webhooks and 47 ms for rankings. The 4,780 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
+**Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 9 ms for webhooks and 21 ms for rankings. The 4,791 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
 
 ## Tradeoffs
 

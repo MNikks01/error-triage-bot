@@ -26,6 +26,11 @@ const ConfigSchema = z.object({
   ANTHROPIC_API_KEY: z.string().optional(),
   HINT_MODEL: z.string().default("claude-opus-5-5"),
   WORKER_TICK_SECONDS: z.coerce.number().int().min(1).default(30),
+  DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
+  /** Server-side cap per SQL statement; a runaway query fails instead of holding a connection. */
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(100).default(5000),
+  /** Hard deadline for graceful shutdown; covers an in-flight LLM hint call. */
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

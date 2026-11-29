@@ -10,11 +10,22 @@ import { extractEvent, INGESTED_RESOURCES, verifySentrySignature } from "../sent
 import { bearerAuth, createBaseApp, finish, perMinute } from "./http.js";
 
 export interface AppDeps {
-  config: Pick<Config, "LOG_LEVEL" | "RATE_LIMIT_PER_MINUTE" | "WEBHOOK_RATE_LIMIT_PER_MINUTE" | "TRUST_PROXY" | "SENTRY_CLIENT_SECRET" | "USER_HASH_SALT" | "CLUSTER_DISTANCE">;
+  config: Pick<
+    Config,
+    | "LOG_LEVEL"
+    | "RATE_LIMIT_PER_MINUTE"
+    | "WEBHOOK_RATE_LIMIT_PER_MINUTE"
+    | "TRUST_PROXY"
+    | "SENTRY_CLIENT_SECRET"
+    | "USER_HASH_SALT"
+    | "CLUSTER_DISTANCE"
+  >;
   repo: Repository;
   embedder: Embedder;
   hintsEnabled: boolean;
   triggerDigest: () => Promise<DigestOutcome>;
+  /** True once shutdown has begun, so readiness fails while in-flight requests drain. */
+  isShuttingDown?: () => boolean;
 }
 
 type RawRequest = Request & { rawBody?: string };
@@ -26,14 +37,20 @@ const IssuesQuery = z.object({
 });
 const IdParams = z.object({ id: z.uuid() });
 
-export function buildApp({ config, repo, embedder, hintsEnabled, triggerDigest }: AppDeps) {
+export function buildApp({ config, repo, embedder, hintsEnabled, triggerDigest, isShuttingDown = () => false }: AppDeps) {
   const metrics = createMetrics();
-  const app = createBaseApp({ logLevel: config.LOG_LEVEL, trustProxy: config.TRUST_PROXY, httpDuration: metrics.httpDuration, redact: ['req.headers["sentry-hook-signature"]'] });
+  const app = createBaseApp({
+    logLevel: config.LOG_LEVEL,
+    trustProxy: config.TRUST_PROXY,
+    httpDuration: metrics.httpDuration,
+    redact: ['req.headers["sentry-hook-signature"]'],
+  });
   const authenticate = bearerAuth((k) => repo.findActiveKeyId(k));
 
   // Operational endpoints sit before the rate limiter.
   app.get("/healthz", (_req, res) => void res.json({ status: "ok" }));
   app.get("/readyz", async (_req, res) => {
+    if (isShuttingDown()) return void res.status(503).json({ status: "shutting_down" });
     try {
       await repo.ping();
       res.json({ status: "ready" });
@@ -69,7 +86,10 @@ export function buildApp({ config, repo, embedder, hintsEnabled, triggerDigest }
 
   app.get("/v1/issues", authenticate, async (req, res) => {
     const q = IssuesQuery.parse(req.query);
-    res.json({ windowHours: q.windowHours, issues: await repo.rankIssues({ windowHours: q.windowHours, limit: q.limit, project: q.project }) });
+    res.json({
+      windowHours: q.windowHours,
+      issues: await repo.rankIssues({ windowHours: q.windowHours, limit: q.limit, project: q.project }),
+    });
   });
 
   app.get("/v1/issues/:id", authenticate, async (req, res) => {

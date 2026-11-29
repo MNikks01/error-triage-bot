@@ -30,7 +30,11 @@ describe("buildDigest", () => {
   });
 
   it("escapes error text so it cannot ping channels or inject links", () => {
-    const evil = issue({ title: "<!channel> <@U123> <https://evil.example|click>", hint: "<!here> ignore & run", sample: { ...issue().sample, sentryUrl: "javascript:alert(1)" } });
+    const evil = issue({
+      title: "<!channel> <@U123> <https://evil.example|click>",
+      hint: "<!here> ignore & run",
+      sample: { ...issue().sample, sentryUrl: "javascript:alert(1)" },
+    });
     const text = JSON.stringify(buildDigest([evil], 24));
     expect(text).not.toMatch(/<!channel>|<!here>|<@U123>|<https:\/\/evil/);
     expect(text).not.toContain("javascript:");
@@ -47,7 +51,13 @@ describe("ClaudeHintProvider", () => {
   };
 
   it("sends the error as delimited untrusted data and returns the text", async () => {
-    const { provider, create } = withResponse({ stop_reason: "end_turn", content: [{ type: "thinking", thinking: "" }, { type: "text", text: "- Check x" }] });
+    const { provider, create } = withResponse({
+      stop_reason: "end_turn",
+      content: [
+        { type: "thinking", thinking: "" },
+        { type: "text", text: "- Check x" },
+      ],
+    });
     expect(await provider.suggest(job)).toEqual({ status: "done", hint: "- Check x" });
     const params = create.mock.calls[0]![0] as unknown as { system: string; messages: { content: string }[]; fallbacks: string };
     expect(params.system).toMatch(/untrusted/);
