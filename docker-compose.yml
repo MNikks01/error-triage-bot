@@ -1,0 +1,44 @@
+x-app: &app
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    postgres: { condition: service_healthy }
+  environment: &env
+    DATABASE_URL: postgres://etb:${POSTGRES_PASSWORD}@postgres:5432/etb
+    SENTRY_CLIENT_SECRET: ${SENTRY_CLIENT_SECRET:?set SENTRY_CLIENT_SECRET in .env}
+    USER_HASH_SALT: ${USER_HASH_SALT:?set USER_HASH_SALT in .env}
+    SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    WEBHOOK_RATE_LIMIT_PER_MINUTE: ${WEBHOOK_RATE_LIMIT_PER_MINUTE:-1200}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: etb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: etb
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U etb"]
+      interval: 5s
+      retries: 10
+
+  api:
+    <<: *app
+    ports: ["3000:3000"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker.js"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9091/healthz"]
+      interval: 30s
+
+volumes:
+  pgdata:
