@@ -1,6 +1,4 @@
-import helmet from "@fastify/helmet";
-import rateLimit from "@fastify/rate-limit";
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import express, { type Request } from "express";
 import { z } from "zod";
 import type { Config } from "../config.js";
 import type { Repository } from "../db/repository.js";
@@ -9,6 +7,7 @@ import { normalizeEvent } from "../domain/normalize.js";
 import type { DigestOutcome } from "../jobs.js";
 import { createMetrics } from "../metrics.js";
 import { extractEvent, INGESTED_RESOURCES, verifySentrySignature } from "../sentry/webhook.js";
+import { bearerAuth, createBaseApp, finish, perMinute } from "./http.js";
 
 export interface AppDeps {
   config: Pick<Config, "LOG_LEVEL" | "RATE_LIMIT_PER_MINUTE" | "WEBHOOK_RATE_LIMIT_PER_MINUTE" | "TRUST_PROXY" | "SENTRY_CLIENT_SECRET" | "USER_HASH_SALT" | "CLUSTER_DISTANCE">;
@@ -18,11 +17,7 @@ export interface AppDeps {
   triggerDigest: () => Promise<DigestOutcome>;
 }
 
-declare module "fastify" {
-  interface FastifyRequest {
-    rawBody?: string;
-  }
-}
+type RawRequest = Request & { rawBody?: string };
 
 const IssuesQuery = z.object({
   windowHours: z.coerce.number().int().min(1).max(720).default(24),
@@ -31,87 +26,60 @@ const IssuesQuery = z.object({
 });
 const IdParams = z.object({ id: z.uuid() });
 
-export async function buildApp({ config, repo, embedder, hintsEnabled, triggerDigest }: AppDeps) {
-  const app = Fastify({
-    logger: { level: config.LOG_LEVEL, redact: ["req.headers.authorization", 'req.headers["sentry-hook-signature"]'] },
-    bodyLimit: 1024 * 1024,
-    trustProxy: config.TRUST_PROXY,
-    requestIdHeader: "x-request-id",
-  });
-
-  // Keep the exact bytes: Sentry signs the raw body, and re-serialising JSON would break the HMAC.
-  app.addContentTypeParser("application/json", { parseAs: "string" }, (req, body, done) => {
-    req.rawBody = body as string;
-    try {
-      done(null, body === "" ? undefined : JSON.parse(body as string));
-    } catch {
-      done(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 }), undefined);
-    }
-  });
-
+export function buildApp({ config, repo, embedder, hintsEnabled, triggerDigest }: AppDeps) {
   const metrics = createMetrics();
-  app.addHook("onResponse", async (req, reply) => {
-    metrics.httpDuration.observe({ method: req.method, route: req.routeOptions.url ?? "unmatched", status_code: reply.statusCode }, reply.elapsedTime / 1000);
-  });
+  const app = createBaseApp({ logLevel: config.LOG_LEVEL, trustProxy: config.TRUST_PROXY, httpDuration: metrics.httpDuration, redact: ['req.headers["sentry-hook-signature"]'] });
+  const authenticate = bearerAuth((k) => repo.findActiveKeyId(k));
 
-  await app.register(helmet);
-  await app.register(rateLimit, { max: config.RATE_LIMIT_PER_MINUTE, timeWindow: "1 minute" });
-
-  app.setErrorHandler((err: { statusCode?: number; message: string }, req, reply) => {
-    if (err instanceof z.ZodError) return reply.status(400).send({ error: "Invalid request", issues: z.flattenError(err) });
-    const status = err.statusCode ?? 500;
-    if (status >= 500) req.log.error({ err }, "request failed");
-    return reply.status(status).send({ error: status >= 500 ? "Internal Server Error" : err.message });
-  });
-
-  const authenticate = async (req: FastifyRequest, reply: FastifyReply) => {
-    const match = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
-    const keyId = match ? await repo.findActiveKeyId(match[1]!) : undefined;
-    if (keyId === undefined) return reply.status(401).send({ error: "Missing or invalid API key" });
-  };
-
-  const ops = { config: { rateLimit: false } };
-  app.get("/healthz", ops, async () => ({ status: "ok" }));
-  app.get("/readyz", ops, async (_req, reply) => {
+  // Operational endpoints sit before the rate limiter.
+  app.get("/healthz", (_req, res) => void res.json({ status: "ok" }));
+  app.get("/readyz", async (_req, res) => {
     try {
       await repo.ping();
-      return { status: "ready" };
+      res.json({ status: "ready" });
     } catch {
-      return reply.status(503).send({ status: "unavailable" });
+      res.status(503).json({ status: "unavailable" });
     }
   });
-  app.get("/metrics", ops, async (_req, reply) => reply.type(metrics.registry.contentType).send(await metrics.registry.metrics()));
+  app.get("/metrics", async (_req, res) => void res.type(metrics.registry.contentType).send(await metrics.registry.metrics()));
 
-  app.post("/webhooks/sentry", { config: { rateLimit: { max: config.WEBHOOK_RATE_LIMIT_PER_MINUTE, timeWindow: "1 minute" } } }, async (req, reply) => {
+  // Keep the exact bytes: Sentry signs the raw body, and re-serialising JSON would break the HMAC.
+  app.use(express.json({ limit: "1mb", verify: (req, _res, buf) => void ((req as RawRequest).rawBody = buf.toString("utf8")) }));
+
+  // Webhooks get their own, higher limit and are not counted against the API limit.
+  app.post("/webhooks/sentry", perMinute(config.WEBHOOK_RATE_LIMIT_PER_MINUTE), async (req: RawRequest, res) => {
     const signature = req.headers["sentry-hook-signature"];
     if (!verifySentrySignature(req.rawBody ?? "", typeof signature === "string" ? signature : undefined, config.SENTRY_CLIENT_SECRET)) {
-      return reply.status(401).send({ error: "Invalid signature" });
+      return void res.status(401).json({ error: "Invalid signature" });
     }
     const resource = req.headers["sentry-hook-resource"];
-    if (typeof resource !== "string" || !INGESTED_RESOURCES.has(resource)) return reply.status(202).send({ status: "ignored" });
+    if (typeof resource !== "string" || !INGESTED_RESOURCES.has(resource)) return void res.status(202).json({ status: "ignored" });
 
     const event = extractEvent(req.body);
-    if (!event) return reply.status(400).send({ error: "Payload has no usable error event" });
+    if (!event) return void res.status(400).json({ error: "Payload has no usable error event" });
 
     const normalized = normalizeEvent(event, config.USER_HASH_SALT);
     const embedding = await embedder.embed(embeddingText(normalized));
     const result = await repo.ingest(normalized, embedding, { maxDistance: config.CLUSTER_DISTANCE, hintsEnabled });
     metrics.ingested.inc({ outcome: result.status });
-    return reply.status(202).send(result);
+    res.status(202).json(result);
   });
 
-  app.get("/v1/issues", { preHandler: authenticate }, async (req) => {
+  app.use(perMinute(config.RATE_LIMIT_PER_MINUTE));
+
+  app.get("/v1/issues", authenticate, async (req, res) => {
     const q = IssuesQuery.parse(req.query);
-    return { windowHours: q.windowHours, issues: await repo.rankIssues({ windowHours: q.windowHours, limit: q.limit, project: q.project }) };
+    res.json({ windowHours: q.windowHours, issues: await repo.rankIssues({ windowHours: q.windowHours, limit: q.limit, project: q.project }) });
   });
 
-  app.get("/v1/issues/:id", { preHandler: authenticate }, async (req, reply) => {
+  app.get("/v1/issues/:id", authenticate, async (req, res) => {
     const params = IdParams.safeParse(req.params);
     const issue = params.success ? await repo.getIssue(params.data.id) : undefined;
-    return issue ?? reply.status(404).send({ error: "Not found" });
+    if (!issue) return void res.status(404).json({ error: "Not found" });
+    res.json(issue);
   });
 
-  app.post("/v1/digest", { preHandler: authenticate, config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async () => ({ status: await triggerDigest() }));
+  app.post("/v1/digest", perMinute(5), authenticate, async (_req, res) => void res.json({ status: await triggerDigest() }));
 
-  return app;
+  return finish(app);
 }
