@@ -1,0 +1,143 @@
+import { createHmac } from "node:crypto";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildApp } from "../../src/api/app.js";
+import { migrate } from "../../src/db/migrate.js";
+import { PgRepository } from "../../src/db/repository.js";
+import { HashingEmbedder } from "../../src/domain/embed.js";
+import type { HintProvider } from "../../src/hints/hints.js";
+import { runDigest, runHintJobs } from "../../src/jobs.js";
+import { createMetrics } from "../../src/metrics.js";
+import { eventId, sentryPayload } from "../helpers.js";
+
+const adminUrl = process.env.DATABASE_URL;
+const dbName = `etb_test_${process.pid}_${Date.now()}`;
+const SECRET = "sentry-secret-0123456789";
+const silent = { info() {}, warn() {} };
+
+describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postgres + pgvector)", () => {
+  let admin: pg.Pool;
+  let pool: pg.Pool;
+  let repo: PgRepository;
+  let app: Awaited<ReturnType<typeof buildApp>>;
+  let key: string;
+  const sent: unknown[] = [];
+
+  const post = (body: object, opts: { resource?: string; secret?: string } = {}) => {
+    const raw = JSON.stringify(body);
+    return app.inject({
+      method: "POST",
+      url: "/webhooks/sentry",
+      headers: {
+        "content-type": "application/json",
+        "sentry-hook-resource": opts.resource ?? "error",
+        "sentry-hook-signature": createHmac("sha256", opts.secret ?? SECRET).update(raw).digest("hex"),
+      },
+      payload: raw,
+    });
+  };
+  const ingest = async (o: Parameters<typeof sentryPayload>[0] = {}) => (await post(sentryPayload({ eventId: eventId(), ...o }))).json();
+  const auth = () => ({ authorization: `Bearer ${key}` });
+  const digest = (force = false) => runDigest(repo, createMetrics(), silent, { slackWebhookUrl: "https://hooks.slack.com/services/T/B/x", intervalHours: 24, topN: 10, force, send: async (_u, p) => void sent.push(p) });
+
+  beforeAll(async () => {
+    admin = new pg.Pool({ connectionString: adminUrl });
+    await admin.query(`CREATE DATABASE ${dbName}`);
+    const url = new URL(adminUrl!);
+    url.pathname = `/${dbName}`;
+    pool = new pg.Pool({ connectionString: url.toString() });
+    expect(await migrate(pool)).toEqual(["001_init.sql"]);
+    repo = new PgRepository(pool);
+    key = await repo.createKey("test");
+    app = await buildApp({
+      config: { LOG_LEVEL: "silent", RATE_LIMIT_PER_MINUTE: 1000, WEBHOOK_RATE_LIMIT_PER_MINUTE: 1000, TRUST_PROXY: false, SENTRY_CLIENT_SECRET: SECRET, USER_HASH_SALT: "salt-0123456789abcdef", CLUSTER_DISTANCE: 0.2 },
+      repo,
+      embedder: new HashingEmbedder(),
+      hintsEnabled: true,
+      triggerDigest: () => digest(true),
+    });
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await pool?.end();
+    await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+    await admin?.end();
+  });
+
+  it("reports health, readiness and metrics", async () => {
+    expect((await app.inject("/healthz")).statusCode).toBe(200);
+    expect((await app.inject("/readyz")).json()).toEqual({ status: "ready" });
+    expect((await app.inject("/metrics")).body).toContain("events_ingested_total");
+  });
+
+  it("rejects unsigned or mis-signed webhooks and ignores other resources", async () => {
+    const body = sentryPayload({ eventId: eventId() });
+    expect((await app.inject({ method: "POST", url: "/webhooks/sentry", headers: { "sentry-hook-resource": "error" }, payload: body })).statusCode).toBe(401);
+    expect((await post(body, { secret: "wrong-secret-0123456789" })).statusCode).toBe(401);
+    expect((await post({ action: "created", data: { installation: {} } }, { resource: "installation" })).json()).toEqual({ status: "ignored" });
+    expect((await post({ action: "created", data: {} })).statusCode).toBe(400);
+  });
+
+  it("groups repeats by fingerprint, merges near-duplicates by embedding and keeps different errors apart", async () => {
+    const first = await ingest({ userId: "u1" });
+    expect(first.status).toBe("created");
+    expect(await ingest({ userId: "u2", value: "Cannot read properties of undefined (reading 'id') for user x@y.io at order 555" })).toEqual({ status: "joined", issueId: first.issueId });
+    expect(await ingest({ userId: "u3", fn: "t" })).toEqual({ status: "merged", issueId: first.issueId }); // minified function name
+    expect((await ingest({ userId: "u3", fn: "t" })).status).toBe("joined"); // alias recorded, no vector search
+    const other = await ingest({ userId: "u1", value: "x.map is not a function" });
+    expect(other.status).toBe("created");
+    expect(other.issueId).not.toBe(first.issueId);
+  });
+
+  it("counts a redelivered event once, even when deliveries race", async () => {
+    const body = sentryPayload({ eventId: eventId(), userId: "u9", value: "ResizeObserver loop limit exceeded", type: "Error" });
+    const results = await Promise.all([post(body), post(body), post(body)]);
+    const statuses = results.map((r) => r.json().status).sort();
+    expect(statuses).toEqual(["created", "duplicate", "duplicate"]);
+  });
+
+  it("puts near-duplicates first seen at the same moment into one issue", async () => {
+    const value = "Cannot read properties of null (reading 'style')";
+    const results = await Promise.all(["a", "b", "c", "d"].map((fn) => ingest({ type: "RaceError", value, fn, userId: "r1" })));
+    expect(new Set(results.map((r) => r.issueId)).size).toBe(1);
+    expect(results.map((r) => r.status).sort()).toEqual(["created", "merged", "merged", "merged"]);
+    await pool.query("DELETE FROM issues WHERE error_type = 'RaceError'"); // keep later ranking assertions simple
+  });
+
+  it("ranks issues by users affected, behind an API key", async () => {
+    expect((await app.inject("/v1/issues")).statusCode).toBe(401);
+    const { issues } = (await app.inject({ url: "/v1/issues", headers: auth() })).json();
+    expect(issues.map((i: { usersAffected: number }) => i.usersAffected)).toEqual([3, 1, 1]);
+    expect(issues[0]).toMatchObject({ events: 4, isNew: true, hintStatus: "pending", frames: ["static/js/main.chunk.js:renderCart", "static/js/main.chunk.js:CheckoutPage"] });
+    expect(JSON.stringify(issues)).not.toMatch(/jane\.doe|203\.0\.113\.7|secret123/);
+    const detail = await app.inject({ url: `/v1/issues/${issues[0].id}`, headers: auth() });
+    expect(detail.json().title).toMatch(/^TypeError: Cannot read properties/);
+    expect((await app.inject({ url: "/v1/issues/not-a-uuid", headers: auth() })).statusCode).toBe(404);
+  });
+
+  it("generates hints once per issue and gives up after three failed attempts", async () => {
+    let calls = 0;
+    const flaky: HintProvider = {
+      async suggest(job) {
+        calls++;
+        if (job.message.includes("ResizeObserver")) throw new Error("upstream 529");
+        return { status: "done", hint: `Fix for ${job.errorType}` };
+      },
+    };
+    for (let i = 0; i < 4; i++) await runHintJobs(repo, flaky, createMetrics(), silent);
+    expect(calls).toBe(5); // two issues once, the failing one three times
+    const { rows } = await pool.query("SELECT hint_status, count(*)::int AS n FROM issues GROUP BY 1 ORDER BY 1");
+    expect(rows).toEqual([{ hint_status: "done", n: 2 }, { hint_status: "failed", n: 1 }]);
+  });
+
+  it("posts one digest per interval, ranked, with hints", async () => {
+    expect(await digest()).toBe("sent");
+    expect(await digest()).toBe("skipped");
+    expect((await app.inject({ method: "POST", url: "/v1/digest", headers: auth() })).json()).toEqual({ status: "sent" });
+    const text = JSON.stringify(sent[0]);
+    expect(text).toContain("3 users · 4 events");
+    expect(text).toContain("Fix for TypeError");
+    expect(text.indexOf("Cannot read properties")).toBeLessThan(text.indexOf("x.map"));
+  });
+});

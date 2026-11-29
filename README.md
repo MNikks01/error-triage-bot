@@ -1,0 +1,79 @@
+# Error Triage Bot
+
+Takes Sentry error events, groups duplicates, ranks the groups by how many users they hit, adds an LLM fix hint to each new group, and posts a daily Slack digest of the top ones.
+
+## Features
+
+- **Sentry webhook** at `POST /webhooks/sentry` for the `error` and `event_alert` resources of a Sentry internal integration. Each request's `sentry-hook-signature` is checked as an HMAC of the raw body.
+- **Clustering** in three steps:
+  1. **Fingerprint:** a hash of error type, masked message and top three in-app frames. Hashed bundle names, URLs, numbers, IDs, emails and IPs are normalised out first.
+  2. **Embedding merge:** if the fingerprint is new, the event joins the nearest issue of the same type, by pgvector cosine distance, within `CLUSTER_DISTANCE` (default 0.2). This catches the same bug with a different property name or minified function.
+  3. **New issue:** if neither step matches, the event starts a new issue.
+- **Impact ranking:** issues are ranked by distinct users affected in the window, then by event count. A redelivered event is counted once.
+- **Fix hints:** a worker asks Claude for a short cause and fix for each new issue. It retries a failed request up to 3 times and records refusals. Hints are on when `ANTHROPIC_API_KEY` is set.
+- **Slack digest:** the top N issues, with users, events, the top frame, the hint and a Sentry link, posted every `DIGEST_INTERVAL_HOURS` or on demand.
+
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `POST /webhooks/sentry` | Sentry signature | Ingest an event |
+| `GET /v1/issues?windowHours=24&limit=20&project=` | Bearer key | Ranked issues |
+| `GET /v1/issues/:id` | Bearer key | One issue with its hint |
+| `POST /v1/digest` | Bearer key | Send the Slack digest now |
+| `GET /healthz`, `/readyz`, `/metrics` | no | Liveness, DB readiness, Prometheus (worker: `:9091/healthz`, `:9091/metrics`) |
+
+## Run
+
+```bash
+cp .env.example .env          # set POSTGRES_PASSWORD, SENTRY_CLIENT_SECRET, USER_HASH_SALT; optionally SLACK_WEBHOOK_URL, ANTHROPIC_API_KEY
+docker compose up -d --build  # postgres (pgvector), api on :3000, worker
+docker compose exec api node dist/keys.js my-team   # prints an API key once
+curl -H "authorization: Bearer etb_..." localhost:3000/v1/issues
+```
+
+In Sentry, create an internal integration (Settings > Developer Settings) with the webhook URL `https://<host>/webhooks/sentry` and the Errors webhook enabled, which needs the Business plan. Alternatively, on any plan, add an alert rule action that sends to the integration. Put the integration's client secret in `SENTRY_CLIENT_SECRET`.
+
+Development needs Node 24, pnpm 12 and Docker:
+
+```bash
+pnpm install && pnpm typecheck && pnpm build
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres pnpm test   # needs pgvector; integration tests skip without it
+k6 run -e API_KEY=etb_... -e SENTRY_CLIENT_SECRET=... load/k6.js           # raise RATE_LIMIT_PER_MINUTE and WEBHOOK_RATE_LIMIT_PER_MINUTE for one load-test IP
+```
+
+## Tech
+
+TypeScript (ESM, strict), Fastify 5, Postgres 17 with pgvector (HNSW index), the Anthropic TypeScript SDK, zod, pino, prom-client, Vitest, k6. The API and the worker share one image. The worker takes hint jobs from Postgres with `FOR UPDATE SKIP LOCKED` and guards the digest with an advisory lock, so replicas are safe.
+
+```
+src/sentry/      signature check and event schema
+src/domain/      masking, fingerprinting, the local embedder (behind an Embedder interface)
+src/db/          migrations runner and the Postgres repository (ingest, ranking, hint queue)
+src/hints/       HintProvider interface and the Claude implementation
+src/slack/       digest blocks and delivery
+src/jobs.ts      hint and digest jobs; src/worker.ts runs them on a tick
+src/api/         HTTP routes
+```
+
+Security and privacy:
+- **Webhook check:** each webhook is HMAC-verified against the raw bytes with a constant-time comparison.
+- **What is stored:** only type, masked message, frames, URL without its query string, browser, release and environment. Request bodies, headers, cookies, breadcrumbs and user fields are dropped, and users are kept only as a salted SHA-256.
+- **LLM input:** the model sees only the masked report, wrapped as untrusted data.
+- **Slack output:** error text and hints are Slack-escaped, so an error message cannot ping `@channel` or inject links. The Slack URL must be `https://hooks.slack.com/`.
+- **Access control:** API keys are stored hashed. There are per-IP rate limits, with a separate limit for webhooks, and a 1 MB body limit.
+- **Hardening:** helmet headers, authorization and signature headers redacted from logs, and 5xx details hidden.
+- **Runtime:** containers run non-root on a read-only filesystem.
+- **CI:** runs `pnpm audit`, typecheck, build, tests against pgvector, and a Docker build.
+
+**Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 9 ms for webhooks and 23 ms for rankings. The 4,790 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
+
+## Tradeoffs
+
+- **The embedding is lexical, not semantic.** Signed feature hashing runs locally, which means no vendor, no cost and no data leaving the process, and it is good at "same error, different identifier". It will not group errors that mean the same thing in different words. A semantic model can replace it behind `Embedder`, but the vector size is fixed at 256 in the migration.
+- **Grouping only merges.** A wrongly merged issue isn't split later. Tune `CLUSTER_DISTANCE`; there is no manual merge or split yet.
+- **Hint model:** hints use `claude-opus-5-5` at low effort, with server-side refusal fallbacks enabled. Set `HINT_MODEL` for a cheaper model. Only new issues get a hint, once.
+- **The live Claude call was not run here** because no API key was available. It is covered by unit tests against a mocked SDK client.
+- **No Redis/BullMQ.** The Postgres queue is enough at one hint per new issue.
+- **No UI.** Slack is the interface for the MVP.
+- **Single tenant:** one Sentry secret and one Slack channel per deployment, while issues are still separated by Sentry project.
+- **No retention job yet** for `issue_events`.
+- **In-memory rate limits** apply per instance.

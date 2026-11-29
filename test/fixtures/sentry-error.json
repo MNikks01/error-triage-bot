@@ -1,0 +1,36 @@
+{
+  "action": "created",
+  "installation": { "uuid": "7a485448-a9e2-4c85-8a3c-4f44175783c9" },
+  "data": {
+    "error": {
+      "event_id": "a2d3f0e1c5b64a7e9f0d1c2b3a495867",
+      "project": "web-app",
+      "title": "TypeError: Cannot read properties of undefined (reading 'id')",
+      "culprit": "renderCart(static/js/cart)",
+      "platform": "javascript",
+      "release": "web@2.14.0",
+      "environment": "production",
+      "datetime": "2026-11-29T10:00:00.000Z",
+      "web_url": "https://acme.sentry.io/issues/4821/events/a2d3f0e1c5b64a7e9f0d1c2b3a495867/",
+      "exception": {
+        "values": [
+          {
+            "type": "TypeError",
+            "value": "Cannot read properties of undefined (reading 'id') for user jane.doe@example.com at order 98213",
+            "stacktrace": {
+              "frames": [
+                { "filename": "https://cdn.acme.com/static/js/vendor.8e1f2a9b.js", "function": "r", "in_app": false },
+                { "filename": "https://cdn.acme.com/static/js/main.3f2a91bc.chunk.js?v=2", "function": "CheckoutPage", "in_app": true },
+                { "filename": "https://cdn.acme.com/static/js/main.3f2a91bc.chunk.js?v=2", "function": "renderCart", "in_app": true }
+              ]
+            }
+          }
+        ]
+      },
+      "user": { "id": "user-1", "ip_address": "203.0.113.7", "email": "jane.doe@example.com" },
+      "request": { "url": "https://shop.acme.com/checkout?token=secret123", "headers": [["Cookie", "session=abc"]] },
+      "contexts": { "browser": { "name": "Chrome", "version": "131.0" } },
+      "breadcrumbs": { "values": [{ "message": "clicked pay" }] }
+    }
+  }
+}
