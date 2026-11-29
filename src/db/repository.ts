@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import pg from "pg";
+import type pg from "pg";
 import type { NormalizedEvent } from "../domain/normalize.js";
 
 export const hashKey = (raw: string) => createHash("sha256").update(raw).digest("hex");
@@ -41,6 +41,30 @@ export interface Repository {
   getIssue(id: string): Promise<RankedIssue | undefined>;
 }
 
+/** Row shapes as node-postgres returns them: bigint counts as string, timestamptz as Date, jsonb parsed. */
+interface IssueRow {
+  id: string;
+  project: string;
+  title: string;
+  event_count: string;
+  first_seen: Date;
+  last_seen: Date;
+  hint: string | null;
+  hint_status: string;
+  sample: NormalizedEvent["sample"];
+  frames: string[];
+  events: string;
+  users: string;
+}
+interface HintRow {
+  id: string;
+  error_type: string;
+  message: string;
+  frames: string[];
+  sample: NormalizedEvent["sample"];
+  hint_attempts: number;
+}
+
 const vec = (v: number[]) => `[${v.map((x) => x.toFixed(6)).join(",")}]`;
 
 const RANK_SQL = `
@@ -66,7 +90,9 @@ export class PgRepository implements Repository {
   }
 
   async findActiveKeyId(rawKey: string) {
-    const { rows } = await this.pool.query<{ id: string }>("SELECT id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL", [hashKey(rawKey)]);
+    const { rows } = await this.pool.query<{ id: string }>("SELECT id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL", [
+      hashKey(rawKey),
+    ]);
     return rows[0] ? Number(rows[0].id) : undefined;
   }
 
@@ -87,7 +113,12 @@ export class PgRepository implements Repository {
 
       let status: "joined" | "merged" | "created" = "joined";
       const findAlias = async () =>
-        (await client.query<{ issue_id: string }>("SELECT issue_id FROM issue_fingerprints WHERE project = $1 AND fingerprint = $2", [e.project, e.fingerprint])).rows[0]?.issue_id;
+        (
+          await client.query<{ issue_id: string }>("SELECT issue_id FROM issue_fingerprints WHERE project = $1 AND fingerprint = $2", [
+            e.project,
+            e.fingerprint,
+          ])
+        ).rows[0]?.issue_id;
       let issueId = await findAlias();
 
       if (!issueId) {
@@ -107,15 +138,31 @@ export class PgRepository implements Repository {
           const created = await client.query<{ id: string }>(
             `INSERT INTO issues (project, title, error_type, message, frames, embedding, sample, hint_status)
              VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8) RETURNING id`,
-            [e.project, e.title, e.errorType, e.message, JSON.stringify(e.frames), vec(embedding), e.sample, opts.hintsEnabled ? "pending" : "disabled"],
+            [
+              e.project,
+              e.title,
+              e.errorType,
+              e.message,
+              JSON.stringify(e.frames),
+              vec(embedding),
+              e.sample,
+              opts.hintsEnabled ? "pending" : "disabled",
+            ],
           );
           issueId = created.rows[0]!.id;
           status = "created";
         }
-        await client.query("INSERT INTO issue_fingerprints (project, fingerprint, issue_id) VALUES ($1, $2, $3)", [e.project, e.fingerprint, issueId]);
+        await client.query("INSERT INTO issue_fingerprints (project, fingerprint, issue_id) VALUES ($1, $2, $3)", [
+          e.project,
+          e.fingerprint,
+          issueId,
+        ]);
       }
 
-      await client.query("UPDATE issues SET last_seen = now(), event_count = event_count + 1, sample = $2 WHERE id = $1", [issueId, e.sample]);
+      await client.query("UPDATE issues SET last_seen = now(), event_count = event_count + 1, sample = $2 WHERE id = $1", [
+        issueId,
+        e.sample,
+      ]);
       await client.query("INSERT INTO issue_events (event_id, issue_id, user_hash) VALUES ($1, $2, $3)", [e.eventId, issueId, e.userHash]);
       await client.query("COMMIT");
       return { status, issueId };
@@ -128,33 +175,32 @@ export class PgRepository implements Repository {
     }
   }
 
-  private toRanked(r: Record<string, unknown>, windowHours: number): RankedIssue {
-    const firstSeen = (r.first_seen as Date).toISOString();
+  private toRanked(r: IssueRow, windowHours: number): RankedIssue {
     return {
-      id: r.id as string,
-      project: r.project as string,
-      title: r.title as string,
-      usersAffected: Number(r.users ?? 0),
-      events: Number(r.events ?? 0),
+      id: r.id,
+      project: r.project,
+      title: r.title,
+      usersAffected: Number(r.users),
+      events: Number(r.events),
       totalEvents: Number(r.event_count),
-      firstSeen,
-      lastSeen: (r.last_seen as Date).toISOString(),
-      isNew: Date.now() - new Date(firstSeen).getTime() < windowHours * 3_600_000,
-      hint: (r.hint as string | null) ?? null,
-      hintStatus: r.hint_status as string,
-      sample: r.sample as RankedIssue["sample"],
-      frames: r.frames as string[],
+      firstSeen: r.first_seen.toISOString(),
+      lastSeen: r.last_seen.toISOString(),
+      isNew: Date.now() - r.first_seen.getTime() < windowHours * 3_600_000,
+      hint: r.hint,
+      hintStatus: r.hint_status,
+      sample: r.sample,
+      frames: r.frames,
     };
   }
 
   /** Issues seen in the window, ranked by distinct users affected, then event volume. */
   async rankIssues({ windowHours, limit, project }: { windowHours: number; limit: number; project?: string }) {
-    const { rows } = await this.pool.query(RANK_SQL, [windowHours, limit, project ?? null]);
+    const { rows } = await this.pool.query<IssueRow>(RANK_SQL, [windowHours, limit, project ?? null]);
     return rows.map((r) => this.toRanked(r, windowHours));
   }
 
   async getIssue(id: string) {
-    const { rows } = await this.pool.query(
+    const { rows } = await this.pool.query<IssueRow>(
       `SELECT i.*, (SELECT count(*) FROM issue_events e WHERE e.issue_id = i.id AND e.received_at > now() - interval '24 hours') AS events,
               (SELECT count(DISTINCT user_hash) FROM issue_events e WHERE e.issue_id = i.id AND e.received_at > now() - interval '24 hours') AS users
        FROM issues i WHERE i.id = $1`,
@@ -167,7 +213,7 @@ export class PgRepository implements Repository {
 
   /** Claims up to `limit` issues needing a hint; a run stuck for 10 minutes is reclaimed. */
   async claimHintJobs(limit: number): Promise<HintJob[]> {
-    const { rows } = await this.pool.query(
+    const { rows } = await this.pool.query<HintRow>(
       `UPDATE issues SET hint_status = 'running', hint_started_at = now(), hint_attempts = hint_attempts + 1
        WHERE id IN (
          SELECT id FROM issues
@@ -176,11 +222,22 @@ export class PgRepository implements Repository {
        RETURNING id, error_type, message, frames, sample, hint_attempts`,
       [limit],
     );
-    return rows.map((r) => ({ id: r.id, errorType: r.error_type, message: r.message, frames: r.frames, sample: r.sample, attempts: r.hint_attempts }));
+    return rows.map((r) => ({
+      id: r.id,
+      errorType: r.error_type,
+      message: r.message,
+      frames: r.frames,
+      sample: r.sample,
+      attempts: r.hint_attempts,
+    }));
   }
 
   async finishHint(id: string, result: { status: "done" | "refused" | "failed" | "pending"; hint?: string }) {
-    await this.pool.query("UPDATE issues SET hint_status = $2, hint = COALESCE($3, hint) WHERE id = $1", [id, result.status, result.hint ?? null]);
+    await this.pool.query("UPDATE issues SET hint_status = $2, hint = COALESCE($3, hint) WHERE id = $1", [
+      id,
+      result.status,
+      result.hint ?? null,
+    ]);
   }
 
   async tryLock(name: string): Promise<(() => Promise<void>) | null> {
@@ -202,6 +259,10 @@ export class PgRepository implements Repository {
   }
 
   async recordDigest(status: "sent" | "error" | "empty", issueCount: number, error?: string) {
-    await this.pool.query("INSERT INTO digests (status, issue_count, error) VALUES ($1, $2, $3)", [status, issueCount, error?.slice(0, 1000) ?? null]);
+    await this.pool.query("INSERT INTO digests (status, issue_count, error) VALUES ($1, $2, $3)", [
+      status,
+      issueCount,
+      error?.slice(0, 1000) ?? null,
+    ]);
   }
 }

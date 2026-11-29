@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { cosineDistance, EMBEDDING_DIMS, embeddingText, HashingEmbedder } from "../../src/domain/embed.js";
 
 const embedder = new HashingEmbedder();
-const text = (message: string, fn = "renderCart") => embeddingText({ errorType: "TypeError", message, frames: [`static/js/main.chunk.js:${fn}`, "static/js/main.chunk.js:CheckoutPage"] });
+const text = (message: string, fn = "renderCart") =>
+  embeddingText({ errorType: "TypeError", message, frames: [`static/js/main.chunk.js:${fn}`, "static/js/main.chunk.js:CheckoutPage"] });
 const dist = async (a: string, b: string) => cosineDistance(await embedder.embed(a), await embedder.embed(b));
 
 describe("HashingEmbedder", () => {

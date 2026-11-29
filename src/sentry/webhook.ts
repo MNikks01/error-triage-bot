@@ -22,7 +22,10 @@ const ExceptionValue = z
   .object({
     type: z.string().nullish(),
     value: z.string().nullish(),
-    stacktrace: z.object({ frames: z.array(Frame).nullish() }).passthrough().nullish(),
+    stacktrace: z
+      .object({ frames: z.array(Frame).nullish() })
+      .passthrough()
+      .nullish(),
   })
   .passthrough();
 
@@ -39,10 +42,19 @@ export const SentryEvent = z
     environment: z.string().nullish(),
     datetime: z.string().nullish(),
     web_url: z.string().nullish(),
-    exception: z.object({ values: z.array(ExceptionValue).nullish() }).passthrough().nullish(),
-    user: z.object({ id: z.union([z.string(), z.number()]).nullish(), ip_address: z.string().nullish() }).passthrough().nullish(),
+    exception: z
+      .object({ values: z.array(ExceptionValue).nullish() })
+      .passthrough()
+      .nullish(),
+    user: z
+      .object({ id: z.union([z.string(), z.number()]).nullish(), ip_address: z.string().nullish() })
+      .passthrough()
+      .nullish(),
     request: z.object({ url: z.string().nullish(), headers: z.unknown() }).passthrough().nullish(),
-    contexts: z.object({ browser: z.object({ name: z.string().nullish(), version: z.string().nullish() }).passthrough().nullish() }).passthrough().nullish(),
+    contexts: z
+      .object({ browser: z.object({ name: z.string().nullish(), version: z.string().nullish() }).passthrough().nullish() })
+      .passthrough()
+      .nullish(),
   })
   .passthrough();
 

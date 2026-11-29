@@ -25,7 +25,7 @@ function bucket(feature: string): [number, number] {
  * No data leaves the process. Captures lexical similarity (same error, different variable or minified name).
  */
 export class HashingEmbedder implements Embedder {
-  async embed(text: string): Promise<number[]> {
+  embed(text: string): Promise<number[]> {
     const [head = "", ...frames] = text.split("\n");
     const v = new Array<number>(EMBEDDING_DIMS).fill(0);
     const add = (feature: string, weight: number) => {
@@ -39,13 +39,13 @@ export class HashingEmbedder implements Embedder {
     });
     for (const f of frames) add(`fn:${f.slice(f.lastIndexOf(":") + 1).toLowerCase()}`, 0.5);
     const norm = Math.hypot(...v) || 1;
-    return v.map((x) => x / norm);
+    return Promise.resolve(v.map((x) => x / norm));
   }
 }
 
 /** First line: type and message. Following lines: one frame each. */
-export const embeddingText = (e: Pick<NormalizedEvent, "errorType" | "message" | "frames">) => [`${e.errorType} ${e.message}`, ...e.frames].join("\n");
-
+export const embeddingText = (e: Pick<NormalizedEvent, "errorType" | "message" | "frames">) =>
+  [`${e.errorType} ${e.message}`, ...e.frames].join("\n");
 
 export function cosineDistance(a: number[], b: number[]): number {
   let dot = 0;

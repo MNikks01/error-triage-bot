@@ -38,7 +38,15 @@ function payload() {
       error: {
         event_id: hex(crypto.randomBytes(16)),
         project: "web-app",
-        exception: { values: [{ type: "TypeError", value: m, stacktrace: { frames: [{ filename: "https://cdn.acme.com/static/js/main.3f2a91bc.chunk.js", function: fn, in_app: true }] } }] },
+        exception: {
+          values: [
+            {
+              type: "TypeError",
+              value: m,
+              stacktrace: { frames: [{ filename: "https://cdn.acme.com/static/js/main.3f2a91bc.chunk.js", function: fn, in_app: true }] },
+            },
+          ],
+        },
         user: { id: `u${Math.floor(Math.random() * 500)}` },
         contexts: { browser: { name: "Chrome", version: "131" } },
       },
@@ -53,7 +61,11 @@ function hex(buf) {
 export function webhook() {
   const body = payload();
   const res = http.post(`${BASE}/webhooks/sentry`, body, {
-    headers: { "content-type": "application/json", "sentry-hook-resource": "error", "sentry-hook-signature": crypto.hmac("sha256", SECRET, body, "hex") },
+    headers: {
+      "content-type": "application/json",
+      "sentry-hook-resource": "error",
+      "sentry-hook-signature": crypto.hmac("sha256", SECRET, body, "hex"),
+    },
   });
   check(res, { "webhook 202": (r) => r.status === 202 });
 }

@@ -6,7 +6,13 @@ const base = { DATABASE_URL: "postgres://u:p@localhost:5432/db", SENTRY_CLIENT_S
 describe("loadConfig", () => {
   it("applies safe defaults", () => {
     const c = loadConfig({ ...base });
-    expect(c).toMatchObject({ PORT: 3000, CLUSTER_DISTANCE: 0.2, DIGEST_INTERVAL_HOURS: 24, HINT_MODEL: "claude-opus-5-5", TRUST_PROXY: false });
+    expect(c).toMatchObject({
+      PORT: 3000,
+      CLUSTER_DISTANCE: 0.2,
+      DIGEST_INTERVAL_HOURS: 24,
+      HINT_MODEL: "claude-opus-5-5",
+      TRUST_PROXY: false,
+    });
   });
   it("treats empty optional values as unset", () => {
     const c = loadConfig({ ...base, SLACK_WEBHOOK_URL: "", ANTHROPIC_API_KEY: "" });

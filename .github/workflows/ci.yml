@@ -25,6 +25,7 @@ jobs:
         with: { node-version: 24, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm audit --prod --audit-level high
+      - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm build
       - run: pnpm test
