@@ -42,7 +42,7 @@ k6 run -e API_KEY=etb_... -e SENTRY_CLIENT_SECRET=... load/k6.js           # rai
 
 ## Tech
 
-TypeScript (ESM, strict), Fastify 5, Postgres 17 with pgvector (HNSW index), the Anthropic TypeScript SDK, zod, pino, prom-client, Vitest, k6. The API and the worker share one image. The worker takes hint jobs from Postgres with `FOR UPDATE SKIP LOCKED` and guards the digest with an advisory lock, so replicas are safe.
+TypeScript (ESM, strict), Express 5 with helmet, express-rate-limit and pino-http, Postgres 17 with pgvector (HNSW index), the Anthropic TypeScript SDK, zod, prom-client, Vitest + supertest, k6. The API and the worker share one image. The worker takes hint jobs from Postgres with `FOR UPDATE SKIP LOCKED` and guards the digest with an advisory lock, so replicas are safe.
 
 ```
 src/sentry/      signature check and event schema
@@ -51,7 +51,7 @@ src/db/          migrations runner and the Postgres repository (ingest, ranking,
 src/hints/       HintProvider interface and the Claude implementation
 src/slack/       digest blocks and delivery
 src/jobs.ts      hint and digest jobs; src/worker.ts runs them on a tick
-src/api/         HTTP routes
+src/api/         Express setup (http.ts) and routes
 ```
 
 Security and privacy:
@@ -64,7 +64,7 @@ Security and privacy:
 - **Runtime:** containers run non-root on a read-only filesystem.
 - **CI:** runs `pnpm audit`, typecheck, build, tests against pgvector, and a Docker build.
 
-**Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 9 ms for webhooks and 23 ms for rankings. The 4,790 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
+**Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 11 ms for webhooks and 47 ms for rankings. The 4,780 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
 
 ## Tradeoffs
 
