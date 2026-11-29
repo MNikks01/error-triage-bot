@@ -30,7 +30,7 @@ docker compose exec api node dist/keys.js my-team   # prints an API key once
 curl -H "authorization: Bearer etb_..." localhost:3000/v1/issues
 ```
 
-In Sentry, create an internal integration (Settings > Developer Settings) with the webhook URL `https://<host>/webhooks/sentry` and the Errors webhook enabled, which needs the Business plan. Alternatively, on any plan, add an alert rule action that sends to the integration. Put the integration's client secret in `SENTRY_CLIENT_SECRET`.
+In Sentry, create an internal integration (Settings > Developer Settings) with the webhook URL `https://<host>/webhooks/sentry` and either the Errors webhook enabled or an alert rule action that sends to the integration. Put the integration's client secret in `SENTRY_CLIENT_SECRET`.
 
 Development needs Node 24, pnpm 12 and Docker:
 
