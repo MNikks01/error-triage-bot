@@ -25,14 +25,44 @@ jobs:
         with: { node-version: 24, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm audit --prod --audit-level high
-      - run: pnpm lint
+      - run: pnpm lint # circular-dependency check, ESLint, Prettier
       - run: pnpm typecheck
       - run: pnpm build
       - run: pnpm test
+      - name: Validate Prometheus rules
+        run: docker run --rm -v "$PWD/ops/prometheus:/r:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /r/rules.yml /r/alerts.yml
 
-  docker:
+  e2e:
+    # Staging-style smoke test: real image, real database, backup/restore, graceful stop.
     runs-on: ubuntu-latest
     needs: test
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t error-triage-bot .
+      - name: Start the stack
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "SENTRY_CLIENT_SECRET=$(openssl rand -hex 16)"
+            echo "USER_HASH_SALT=$(openssl rand -hex 16)"
+            echo "GIT_SHA=${{ github.sha }}"
+          } > .env
+          docker compose up -d --build --wait
+      - name: Smoke test
+        run: scripts/smoke.sh http://localhost:3000 "$(docker compose exec -T api node dist/keys.js ci)" "$(grep SENTRY_CLIENT_SECRET .env | cut -d= -f2)"
+      - run: scripts/backup-restore-test.sh
+      - name: Graceful stop exits 0
+        run: |
+          docker compose stop api worker
+          for s in api worker; do test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq $s)")" = 0; done
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
+
+  image:
+    # Images are tagged with the commit SHA so any previous build can be redeployed for rollback.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t error-triage-bot:${{ github.sha }} .

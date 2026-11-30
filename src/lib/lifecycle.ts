@@ -1,5 +1,6 @@
 import type { Server } from "node:http";
 import type { Logger } from "pino";
+import { captureError, flushErrors } from "./errors.js";
 
 type Step = () => Promise<void>;
 
@@ -17,7 +18,7 @@ export function installShutdown(log: Logger, timeoutMs: number, steps: Step[]) {
       log.error({ timeoutMs }, "shutdown deadline exceeded");
       process.exit(1);
     }, timeoutMs).unref();
-    for (const step of steps) {
+    for (const step of [...steps, flushErrors]) {
       try {
         await step();
       } catch (err) {
@@ -30,10 +31,12 @@ export function installShutdown(log: Logger, timeoutMs: number, steps: Step[]) {
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => void shutdown(signal, 0));
   process.on("unhandledRejection", (err) => {
     log.fatal({ err }, "unhandled rejection");
+    captureError(err);
     void shutdown("unhandledRejection", 1);
   });
   process.on("uncaughtException", (err) => {
     log.fatal({ err }, "uncaught exception");
+    captureError(err);
     void shutdown("uncaughtException", 1);
   });
   return { isShuttingDown: () => shuttingDown };

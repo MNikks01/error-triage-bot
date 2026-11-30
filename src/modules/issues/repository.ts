@@ -1,9 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
-import type { NormalizedEvent } from "../domain/normalize.js";
-
-export const hashKey = (raw: string) => createHash("sha256").update(raw).digest("hex");
-export const generateKey = () => `etb_${randomBytes(32).toString("base64url")}`;
+import type { NormalizedEvent } from "../ingest/normalize.js";
 
 export type IngestResult = { status: "duplicate" } | { status: "joined" | "merged" | "created"; issueId: string };
 
@@ -23,25 +19,7 @@ export interface RankedIssue {
   frames: string[];
 }
 
-export interface HintJob {
-  id: string;
-  errorType: string;
-  message: string;
-  frames: string[];
-  sample: NormalizedEvent["sample"];
-  attempts: number;
-}
-
-/** Storage port for the HTTP layer and worker; Postgres + pgvector is the only adapter. */
-export interface Repository {
-  ping(): Promise<void>;
-  findActiveKeyId(rawKey: string): Promise<number | undefined>;
-  ingest(e: NormalizedEvent, embedding: number[], opts: { maxDistance: number; hintsEnabled: boolean }): Promise<IngestResult>;
-  rankIssues(opts: { windowHours: number; limit: number; project?: string }): Promise<RankedIssue[]>;
-  getIssue(id: string): Promise<RankedIssue | undefined>;
-}
-
-/** Row shapes as node-postgres returns them: bigint counts as string, timestamptz as Date, jsonb parsed. */
+/** Row shape as node-postgres returns it: bigint counts as string, timestamptz as Date, jsonb parsed. */
 interface IssueRow {
   id: string;
   project: string;
@@ -56,14 +34,6 @@ interface IssueRow {
   events: string;
   users: string;
 }
-interface HintRow {
-  id: string;
-  error_type: string;
-  message: string;
-  frames: string[];
-  sample: NormalizedEvent["sample"];
-  hint_attempts: number;
-}
 
 const vec = (v: number[]) => `[${v.map((x) => x.toFixed(6)).join(",")}]`;
 
@@ -73,28 +43,12 @@ const RANK_SQL = `
   FROM issues i JOIN issue_events e ON e.issue_id = i.id AND e.received_at > now() - make_interval(hours => $1)
   WHERE ($3::text IS NULL OR i.project = $3)
   GROUP BY i.id
-  ORDER BY users DESC, events DESC, i.last_seen DESC
-  LIMIT $2`;
+  ORDER BY users DESC, events DESC, i.last_seen DESC, i.id
+  LIMIT $2 OFFSET $4`;
 
-export class PgRepository implements Repository {
+/** Issues, their fingerprints and events (Postgres + pgvector). */
+export class IssueRepository {
   constructor(readonly pool: pg.Pool) {}
-
-  async ping() {
-    await this.pool.query("SELECT 1");
-  }
-
-  async createKey(name: string) {
-    const raw = generateKey();
-    await this.pool.query("INSERT INTO api_keys (name, key_hash) VALUES ($1, $2)", [name, hashKey(raw)]);
-    return raw;
-  }
-
-  async findActiveKeyId(rawKey: string) {
-    const { rows } = await this.pool.query<{ id: string }>("SELECT id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL", [
-      hashKey(rawKey),
-    ]);
-    return rows[0] ? Number(rows[0].id) : undefined;
-  }
 
   /**
    * Assigns an event to an issue in one transaction: exact fingerprint first, then the nearest issue by
@@ -194,8 +148,8 @@ export class PgRepository implements Repository {
   }
 
   /** Issues seen in the window, ranked by distinct users affected, then event volume. */
-  async rankIssues({ windowHours, limit, project }: { windowHours: number; limit: number; project?: string }) {
-    const { rows } = await this.pool.query<IssueRow>(RANK_SQL, [windowHours, limit, project ?? null]);
+  async rankIssues({ windowHours, limit, offset = 0, project }: { windowHours: number; limit: number; offset?: number; project?: string }) {
+    const { rows } = await this.pool.query<IssueRow>(RANK_SQL, [windowHours, limit, project ?? null, offset]);
     return rows.map((r) => this.toRanked(r, windowHours));
   }
 
@@ -207,62 +161,5 @@ export class PgRepository implements Repository {
       [id],
     );
     return rows[0] ? this.toRanked(rows[0], 24) : undefined;
-  }
-
-  // ---- worker ----
-
-  /** Claims up to `limit` issues needing a hint; a run stuck for 10 minutes is reclaimed. */
-  async claimHintJobs(limit: number): Promise<HintJob[]> {
-    const { rows } = await this.pool.query<HintRow>(
-      `UPDATE issues SET hint_status = 'running', hint_started_at = now(), hint_attempts = hint_attempts + 1
-       WHERE id IN (
-         SELECT id FROM issues
-         WHERE hint_status = 'pending' OR (hint_status = 'running' AND hint_started_at < now() - interval '10 minutes')
-         ORDER BY first_seen LIMIT $1 FOR UPDATE SKIP LOCKED)
-       RETURNING id, error_type, message, frames, sample, hint_attempts`,
-      [limit],
-    );
-    return rows.map((r) => ({
-      id: r.id,
-      errorType: r.error_type,
-      message: r.message,
-      frames: r.frames,
-      sample: r.sample,
-      attempts: r.hint_attempts,
-    }));
-  }
-
-  async finishHint(id: string, result: { status: "done" | "refused" | "failed" | "pending"; hint?: string }) {
-    await this.pool.query("UPDATE issues SET hint_status = $2, hint = COALESCE($3, hint) WHERE id = $1", [
-      id,
-      result.status,
-      result.hint ?? null,
-    ]);
-  }
-
-  async tryLock(name: string): Promise<(() => Promise<void>) | null> {
-    const client = await this.pool.connect();
-    const { rows } = await client.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtext($1)) AS ok", [name]);
-    if (!rows[0]?.ok) {
-      client.release();
-      return null;
-    }
-    return async () => {
-      await client.query("SELECT pg_advisory_unlock(hashtext($1))", [name]).catch(() => {});
-      client.release();
-    };
-  }
-
-  async lastDigestAt(): Promise<Date | null> {
-    const { rows } = await this.pool.query<{ t: Date | null }>("SELECT max(sent_at) AS t FROM digests WHERE status IN ('sent', 'empty')");
-    return rows[0]?.t ?? null;
-  }
-
-  async recordDigest(status: "sent" | "error" | "empty", issueCount: number, error?: string) {
-    await this.pool.query("INSERT INTO digests (status, issue_count, error) VALUES ($1, $2, $3)", [
-      status,
-      issueCount,
-      error?.slice(0, 1000) ?? null,
-    ]);
   }
 }

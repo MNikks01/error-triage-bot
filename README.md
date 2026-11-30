@@ -13,13 +13,13 @@ Takes Sentry error events, groups duplicates, ranks the groups by how many users
 - **Fix hints:** a worker asks Claude for a short cause and fix for each new issue. It retries a failed request up to 3 times and records refusals. Hints are on when `ANTHROPIC_API_KEY` is set.
 - **Slack digest:** the top N issues, with users, events, the top frame, the hint and a Sentry link, posted every `DIGEST_INTERVAL_HOURS` or on demand.
 
-| Endpoint                                          | Auth             | Purpose                                                                       |
-| ------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------- |
-| `POST /webhooks/sentry`                           | Sentry signature | Ingest an event                                                               |
-| `GET /v1/issues?windowHours=24&limit=20&project=` | Bearer key       | Ranked issues                                                                 |
-| `GET /v1/issues/:id`                              | Bearer key       | One issue with its hint                                                       |
-| `POST /v1/digest`                                 | Bearer key       | Send the Slack digest now                                                     |
-| `GET /healthz`, `/readyz`, `/metrics`             | no               | Liveness, DB readiness, Prometheus (worker: `:9091/healthz`, `:9091/metrics`) |
+| Endpoint                                                   | Auth             | Purpose                                                                       |
+| ---------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------- |
+| `POST /webhooks/sentry`                                    | Sentry signature | Ingest an event                                                               |
+| `GET /v1/issues?windowHours=24&limit=20&offset=0&project=` | Bearer key       | Ranked issues, paginated                                                      |
+| `GET /v1/issues/:id`                                       | Bearer key       | One issue with its hint                                                       |
+| `POST /v1/digest`                                          | Bearer key       | Send the Slack digest now                                                     |
+| `GET /healthz`, `/readyz`, `/metrics`                      | no               | Liveness, DB readiness, Prometheus (worker: `:9091/healthz`, `:9091/metrics`) |
 
 ## Run
 
@@ -45,13 +45,16 @@ k6 run -e API_KEY=etb_... -e SENTRY_CLIENT_SECRET=... load/k6.js           # rai
 TypeScript (ESM, strict), Express 5 with helmet, express-rate-limit and pino-http, Postgres 17 with pgvector (HNSW index), the Anthropic TypeScript SDK, zod, prom-client, Vitest + supertest, k6. The API and the worker share one image. The worker takes hint jobs from Postgres with `FOR UPDATE SKIP LOCKED` and guards the digest with an advisory lock, so replicas are safe.
 
 ```
-src/sentry/      signature check and event schema
-src/domain/      masking, fingerprinting, the local embedder (behind an Embedder interface)
-src/db/          pool, migrations runner and the Postgres repository with typed rows (ingest, ranking, hint queue)
-src/hints/       HintProvider interface and the Claude implementation
-src/slack/       digest blocks and delivery
-src/jobs.ts      hint and digest jobs; src/worker.ts runs them on a tick
-src/api/         Express setup (http.ts) and routes
+src/modules/ingest/   webhook route → ingest service; Sentry signature check, masking, fingerprinting, local embedder
+src/modules/issues/   ranking routes and the pgvector repository (ingest, ranking)
+src/modules/hints/    HintProvider (Claude), Postgres hint queue and the hint job
+src/modules/digest/   digest service, Slack blocks and delivery, digest history
+src/modules/auth/     hashed API keys
+src/modules/health/   /healthz, /readyz, /metrics
+src/lib/              Express setup, pool, migrations, lifecycle, metrics, error tracking
+src/app.ts, worker.ts composition roots; runtime.ts shared wiring; config.ts is the only reader of process.env
+ops/prometheus/       scrape config (API + worker), p95/p99 recording rules, alerts
+scripts/              smoke.sh, backup.sh, restore.sh, backup-restore-test.sh
 ```
 
 **Type safety:** TypeScript strict with `noUncheckedIndexedAccess`. ESLint runs with typescript-eslint's type-checked rules, including no floating promises. Every SQL query has a typed row shape, and zod validates env, webhooks and API inputs.
@@ -64,6 +67,26 @@ src/api/         Express setup (http.ts) and routes
 - **Crashes and timeouts:** unhandled errors take the same shutdown path and exit 1. HTTP servers have request, header and keep-alive timeouts, and Claude calls time out after 60 s.
 - **Updates:** Dependabot covers npm packages, Actions and the base image.
 
+**Reliability:**
+
+- **Idempotent ingest:** the Sentry event id is the primary key of `issue_events`, so a redelivered or retried webhook is counted once. A concurrent redelivery resolves to `duplicate`. There's no client-facing create endpoint, so `Idempotency-Key` isn't needed.
+- **Bounded retries:** Claude calls retry twice in the SDK, with a 60 s timeout. A failed hint job is retried at most 3 times, and a stuck one is reclaimed after 10 minutes.
+- **Pagination:** issue lists page with `limit` (max 100) and `offset`.
+- **Database pool:** the API keeps up to 10 connections and the worker up to 5. Keep (API replicas × 10 + workers × 5) below Postgres `max_connections`.
+
+**Monitoring and error tracking:**
+
+- **Metrics:** per-route latency, `dependency_up` and latency for Postgres, Anthropic and Slack, ingest outcomes, hint and digest counters, and the worker's last tick.
+- **Prometheus:** `ops/prometheus` records p95 and p99 per route. It alerts on the API or worker being down, 5xx rate above 2%, p99 above 1 s, a failing dependency, a stalled worker, and a failed digest. Start it with `docker compose --profile monitoring up` (port 9090). Rules are validated with `promtool` in CI.
+- **Error tracking:** set `SENTRY_DSN` to report this service's own 5xx errors and crashes.
+- **What to watch in production:** `ApiDown`, because Sentry webhooks are lost while the API is down. Also watch `events_ingested_total` by outcome and `dependency_up{dependency="anthropic"}`.
+
+**Backups, staging and rollback:**
+
+- **Backups:** `scripts/backup.sh` and `scripts/restore.sh` wrap `pg_dump` and `pg_restore`, including the pgvector columns. `scripts/backup-restore-test.sh` restores into a scratch database and compares row counts per table. CI runs it.
+- **Staging smoke test:** `scripts/smoke.sh <base-url> <api-key> <sentry-secret>` sends a signed webhook and checks that its redelivery is deduplicated. It also checks that a bad signature is rejected and that the issue appears in the ranking. CI runs it against the Compose stack.
+- **Rollback:** CI tags images with the git SHA, so you can redeploy the previous SHA to roll back. Migrations are additive only, so the previous image keeps working.
+
 Security and privacy:
 
 - **Webhook check:** each webhook is HMAC-verified against the raw bytes with a constant-time comparison.
@@ -71,9 +94,9 @@ Security and privacy:
 - **LLM input:** the model sees only the masked report, wrapped as untrusted data.
 - **Slack output:** error text and hints are Slack-escaped, so an error message cannot ping `@channel` or inject links. The Slack URL must be `https://hooks.slack.com/`.
 - **Access control:** API keys are stored hashed. There are per-IP rate limits, with a separate limit for webhooks, and a 1 MB body limit.
-- **Hardening:** helmet headers, authorization and signature headers redacted from logs, and 5xx details hidden.
+- **Hardening:** helmet headers, and CORS limited to `CORS_ORIGINS` (none by default). Authorization, cookie and signature headers are redacted from logs. One error handler returns safe 4xx messages and hides 5xx details.
 - **Runtime:** containers run non-root on a read-only filesystem.
-- **CI:** runs `pnpm audit`, lint, typecheck, build, tests against pgvector, and a Docker build.
+- **CI:** runs `pnpm audit`, a circular-dependency check, lint, typecheck, build, tests against pgvector, rule validation, an end-to-end stack check and an SHA-tagged Docker build. The end-to-end check covers the smoke test, backup and restore, and a graceful stop that must exit 0.
 
 **Measured** on an M-series laptop with the API on the host and Postgres in Docker. The load was 100 signed webhooks/s (6 errors from 5 call sites by 500 users) plus 10 users polling the ranking, for 40 s. That gave 0 errors, with a 95th-percentile latency of 9 ms for webhooks and 21 ms for rankings. The 4,791 events grouped into exactly 6 issues. The same test through Docker Desktop's port forwarding on macOS showed 0.5–5 s tails that were absent on the host, so measure on Linux before sizing.
 

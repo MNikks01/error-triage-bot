@@ -15,11 +15,13 @@
     "worker": "node dist/worker.js",
     "migrate": "node dist/db/migrate.js",
     "keys:create": "node dist/keys.js",
-    "lint": "eslint . && prettier --check .",
+    "lint": "madge --circular --extensions ts src && eslint . && prettier --check .",
     "format": "prettier --write ."
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
+    "@sentry/node": "^11.20.0",
+    "cors": "^2.8.6",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.5",
     "helmet": "^8.3.0",
@@ -30,11 +32,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^24.19.4",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.2.1",
     "eslint": "^10.16.0",
+    "madge": "^8.0.0",
     "prettier": "^3.10.1",
     "supertest": "^7.3.2",
     "typescript": "^5.9.3",

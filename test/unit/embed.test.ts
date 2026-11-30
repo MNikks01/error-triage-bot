@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cosineDistance, EMBEDDING_DIMS, embeddingText, HashingEmbedder } from "../../src/domain/embed.js";
+import { cosineDistance, EMBEDDING_DIMS, embeddingText, HashingEmbedder } from "../../src/modules/ingest/embed.js";
 
 const embedder = new HashingEmbedder();
 const text = (message: string, fn = "renderCart") =>

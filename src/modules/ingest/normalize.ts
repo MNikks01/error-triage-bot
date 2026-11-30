@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { SentryEvent } from "../sentry/webhook.js";
+import type { SentryEvent } from "./sentry.js";
 
 export interface NormalizedEvent {
   eventId: string;
