@@ -65,6 +65,7 @@ scripts/              smoke.sh, backup.sh, restore.sh, backup-restore-test.sh
 - **API shutdown:** SIGTERM first fails readiness and drains in-flight requests, then closes keep-alive sockets and the pool, under a hard deadline (30 s by default).
 - **Worker shutdown:** the worker finishes the hint call it is running before it exits. A hint job left unfinished is reclaimed after 10 minutes.
 - **Crashes and timeouts:** unhandled errors take the same shutdown path and exit 1. HTTP servers have request, header and keep-alive timeouts, and Claude calls time out after 60 s.
+- **Image and code scanning:** CI scans every image with Trivy and fails on fixable HIGH or CRITICAL CVEs. CodeQL runs on pushes, pull requests and weekly. Runtime images drop npm and corepack, and the Node base image is pinned by digest.
 - **Updates:** Dependabot covers npm packages, Actions and the base image.
 
 **Reliability:**
