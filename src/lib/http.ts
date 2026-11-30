@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import express, { type ErrorRequestHandler, type Express, type Request, type RequestHandler } from "express";
+import cors from "cors";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
 import type { Histogram } from "prom-client";
 import { z } from "zod";
+import { captureError } from "./errors.js";
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -19,6 +21,8 @@ declare global {
 export interface BaseAppOptions {
   logLevel: string;
   trustProxy: boolean;
+  /** Browser origins allowed to call the API; empty means no cross-origin access. */
+  corsOrigins: string[];
   httpDuration: Histogram<"method" | "route" | "status_code">;
   redact?: string[];
 }
@@ -31,7 +35,7 @@ export function createBaseApp(o: BaseAppOptions): Express {
   app.use(
     pinoHttp({
       level: o.logLevel,
-      redact: ["req.headers.authorization", ...(o.redact ?? [])],
+      redact: ["req.headers.authorization", "req.headers.cookie", 'req.headers["idempotency-key"]', ...(o.redact ?? [])],
       genReqId: (req, res) => {
         const given = req.headers["x-request-id"];
         const id = typeof given === "string" && /^[\w-]{1,64}$/.test(given) ? given : randomUUID();
@@ -41,6 +45,14 @@ export function createBaseApp(o: BaseAppOptions): Express {
     }),
   );
   app.use(helmet());
+  app.use(
+    cors({
+      origin: o.corsOrigins.length ? o.corsOrigins : false,
+      methods: ["GET", "POST", "DELETE"],
+      allowedHeaders: ["authorization", "content-type", "idempotency-key", "x-request-id"],
+      maxAge: 600,
+    }),
+  );
   app.use((req, res, next) => {
     const end = o.httpDuration.startTimer();
     res.on("finish", () => {
@@ -52,14 +64,17 @@ export function createBaseApp(o: BaseAppOptions): Express {
   return app;
 }
 
-/** Fixed one-minute window; keyed by client IP (IPv6 by /56) unless a key function is given. */
+/** Rate-limit key for the client IP; IPv6 is grouped by /56 so one host cannot rotate addresses. */
+export const ipKey = (req: Request) => ipKeyGenerator(req.ip ?? "");
+
+/** Fixed one-minute window; keyed by client IP unless a key function is given. */
 export const perMinute = (limit: number, keyGenerator?: (req: Request) => string) =>
   rateLimit({
     windowMs: 60_000,
     limit,
     standardHeaders: "draft-8",
     legacyHeaders: false,
-    keyGenerator: keyGenerator ?? ((req) => ipKeyGenerator(req.ip ?? "")),
+    keyGenerator: keyGenerator ?? ipKey,
     handler: (_req, res) => void res.status(429).json({ error: "Too many requests" }),
   });
 
@@ -86,7 +101,10 @@ const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next) => {
   if (err instanceof z.ZodError) return void res.status(400).json({ error: "Invalid request", issues: z.flattenError(err) });
   const e: HttpError = typeof err === "object" && err !== null ? err : {};
   const status = e.status ?? e.statusCode ?? 500;
-  if (status >= 500) req.log.error({ err }, "request failed");
+  if (status >= 500) {
+    req.log.error({ err }, "request failed");
+    captureError(err);
+  }
   const message =
     status >= 500
       ? "Internal Server Error"

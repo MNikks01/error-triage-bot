@@ -31,6 +31,22 @@ const ConfigSchema = z.object({
   DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(100).default(5000),
   /** Hard deadline for graceful shutdown; covers an in-flight LLM hint call. */
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
+  /** Comma-separated browser origins allowed by CORS; unset means no cross-origin access. */
+  CORS_ORIGINS: z
+    .string()
+    .default("")
+    .transform((s) =>
+      s
+        .split(",")
+        .map((o) => o.trim())
+        .filter(Boolean),
+    )
+    .pipe(z.array(z.url())),
+  /** Error tracking is off unless a Sentry DSN is set. */
+  SENTRY_DSN: z.url().optional(),
+  APP_ENV: z.enum(["development", "staging", "production"]).default("development"),
+  /** Release identifier for error tracking; CI sets it to the git SHA. */
+  GIT_SHA: z.string().max(64).optional(),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

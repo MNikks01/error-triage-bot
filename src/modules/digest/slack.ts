@@ -1,4 +1,4 @@
-import type { RankedIssue } from "../db/repository.js";
+import type { RankedIssue } from "../issues/repository.js";
 
 /** Slack mrkdwn escaping: neutralises <!channel>, <@user> and <url|text> injection from error text. */
 export const escapeSlack = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

@@ -1,8 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it, vi } from "vitest";
-import type { RankedIssue } from "../../src/db/repository.js";
-import { ClaudeHintProvider, describeIssue } from "../../src/hints/hints.js";
-import { buildDigest, escapeSlack } from "../../src/slack/digest.js";
+import type { RankedIssue } from "../../src/modules/issues/repository.js";
+import { ClaudeHintProvider, describeIssue } from "../../src/modules/hints/provider.js";
+import { buildDigest, escapeSlack } from "../../src/modules/digest/slack.js";
 
 const issue = (over: Partial<RankedIssue> = {}): RankedIssue => ({
   id: "1",

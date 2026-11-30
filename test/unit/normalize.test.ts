@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { maskMessage, normalizeEvent, normalizeFilename } from "../../src/domain/normalize.js";
-import { extractEvent } from "../../src/sentry/webhook.js";
+import { maskMessage, normalizeEvent, normalizeFilename } from "../../src/modules/ingest/normalize.js";
+import { extractEvent } from "../../src/modules/ingest/sentry.js";
 import { sentryPayload } from "../helpers.js";
 
 const salt = "0123456789abcdef";

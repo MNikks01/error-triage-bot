@@ -1,7 +1,7 @@
 import pino from "pino";
 import { loadConfig } from "./config.js";
-import { createPool } from "./db/pool.js";
-import { PgRepository } from "./db/repository.js";
+import { createPool } from "./lib/pool.js";
+import { ApiKeyRepository } from "./modules/auth/repository.js";
 
 const name = process.argv[2];
 if (!name) {
@@ -11,9 +11,8 @@ if (!name) {
 const config = loadConfig();
 const pool = createPool(config, pino({ level: config.LOG_LEVEL }), "error-triage-keys");
 try {
-  const key = await new PgRepository(pool).createKey(name);
   // Printed once; only the SHA-256 hash is stored.
-  console.log(key);
+  console.log(await new ApiKeyRepository(pool).create(name));
 } finally {
   await pool.end();
 }

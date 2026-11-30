@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { extractEvent, verifySentrySignature } from "../../src/sentry/webhook.js";
+import { extractEvent, verifySentrySignature } from "../../src/modules/ingest/sentry.js";
 import { sentryPayload } from "../helpers.js";
 
 const secret = "test-secret-0123456789";

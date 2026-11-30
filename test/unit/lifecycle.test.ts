@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import { applyServerTimeouts, closeServer } from "../../src/lifecycle.js";
+import { applyServerTimeouts, closeServer } from "../../src/lib/lifecycle.js";
 
 describe("closeServer", () => {
   it("lets an in-flight request finish, then closes", async () => {

@@ -1,32 +1,27 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import pino from "pino";
-import { buildApp } from "./api/app.js";
+import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
-import { HashingEmbedder } from "./domain/embed.js";
-import { runDigest } from "./jobs.js";
-import { applyServerTimeouts, closeServer, installShutdown } from "./lifecycle.js";
-import { createMetrics } from "./metrics.js";
+import { applyServerTimeouts, closeServer, installShutdown } from "./lib/lifecycle.js";
+import { createMetrics } from "./lib/metrics.js";
+import { runDigest } from "./modules/digest/service.js";
+import { HashingEmbedder } from "./modules/ingest/embed.js";
 import { createRuntime } from "./runtime.js";
 
 const config = loadConfig();
 const log = pino({ level: config.LOG_LEVEL });
-const { pool, repo, hints } = await createRuntime(config, log, 10, "error-triage-api");
-const digestMetrics = createMetrics();
+const { pool, hints, digestStores, digestOptions } = await createRuntime(config, log, 10, "error-triage-api");
+const metrics = createMetrics();
 
 let isShuttingDown = () => false;
 const app = buildApp({
   config,
-  repo,
+  pool,
+  metrics,
   embedder: new HashingEmbedder(),
   hintsEnabled: hints !== null,
   isShuttingDown: () => isShuttingDown(),
-  triggerDigest: () =>
-    runDigest(repo, digestMetrics, log, {
-      slackWebhookUrl: config.SLACK_WEBHOOK_URL,
-      intervalHours: config.DIGEST_INTERVAL_HOURS,
-      topN: config.DIGEST_TOP_N,
-      force: true,
-    }),
+  triggerDigest: () => runDigest(digestStores, metrics, log, { ...digestOptions, force: true }),
 });
 const server = app.listen(config.PORT, config.HOST, () => log.info({ port: config.PORT }, "listening"));
 applyServerTimeouts(server);
