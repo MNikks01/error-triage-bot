@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildApp, type AppDeps } from "../../src/app.js";
 import { createMetrics } from "../../src/lib/metrics.js";
 import { migrate } from "../../src/lib/migrate.js";
@@ -84,6 +84,13 @@ describe.skipIf(!adminUrl)("ingest, clustering, ranking, hints and digest (Postg
 
   afterAll(async () => {
     await pool?.end();
+    // pool.end() can resolve before the last backend disconnects; dropping WITH (FORCE) then kills it and raises an unhandled client error.
+    if (admin) {
+      const db = admin;
+      const connected = async () =>
+        (await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1", [dbName])).rows[0]?.n;
+      await vi.waitFor(async () => expect(await connected()).toBe(0));
+    }
     await admin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
     await admin?.end();
   });

@@ -10,6 +10,7 @@ on:
 permissions:
   contents: read
   security-events: write
+  actions: read # CodeQL reads the workflow run; required on private repos
 
 jobs:
   analyze:
